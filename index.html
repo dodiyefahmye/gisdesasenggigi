@@ -42,6 +42,7 @@ h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--mute
 .add-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .add-btn{display:flex;align-items:center;gap:8px;padding:9px;border:1px solid var(--line);background:#fff;border-radius:10px;cursor:pointer;font-weight:600;text-align:left;color:var(--text)}
 .add-btn:hover{border-color:var(--primary);background:var(--soft)}
+.add-grid .add-btn:last-child:nth-child(odd){grid-column:span 2}
 .add-btn .ic{width:32px;height:32px;border-radius:8px;display:grid;place-items:center;font-size:17px;flex-shrink:0}
 .add-btn small{display:block;font-weight:400;color:var(--muted);font-size:11px}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:9px 14px;border-radius:8px;border:1px solid var(--primary);background:var(--primary);color:#fff;font-weight:600;cursor:pointer}
@@ -248,6 +249,7 @@ table.dt tbody tr:hover{background:var(--soft)}
         <option value="auto">Otomatis (deteksi dari isi file)</option>
         <option value="jalan">Jalan</option><option value="jembatan">Jembatan</option>
         <option value="sungai">Sungai</option><option value="rumah">Rumah Warga</option>
+        <option value="batas">Batas Wilayah</option>
       </select>
       <input type="file" id="importFile" accept=".geojson,.json" class="input">
       <p class="muted">Data dari file akan <b>ditambahkan</b> ke data yang sudah ada.</p>
@@ -357,20 +359,39 @@ const SCHEMA = {
       {k:'keterangan', l:'Keterangan', t:'textarea'}
     ],
     cols:['kk','rt','rw','jiwa','status','listrik']
+  },
+  batas: {
+    label:'Batas Wilayah', icon:'🗺️', bg:'#fdf4ff', geom:'Polygon', hint:'Gambar area (Desa / Dusun / RW / RT)',
+    fields:[
+      {k:'nama', l:'Nama Wilayah', t:'text', req:true},
+      {k:'tingkat', l:'Tingkat Wilayah', t:'select', o:['Desa','Dusun','RW','RT'], half:true},
+      {k:'kepala', l:'Kepala Wilayah', t:'text', half:true},
+      {k:'keterangan', l:'Keterangan', t:'textarea'}
+    ],
+    cols:['nama','tingkat','kepala','luas_ha','jml_rumah','jml_jiwa']
   }
 };
+const TINGKAT = {Desa:'#7c3aed', Dusun:'#db2777', RW:'#ea580c', RT:'#0891b2'};
+const TINGKAT_STYLE = {Desa:{w:4, dash:null, fill:.04}, Dusun:{w:3, dash:'10 6', fill:.07}, RW:{w:2.5, dash:'6 5', fill:.08}, RT:{w:2, dash:'3 5', fill:.1}};
 const LAYERS = Object.keys(SCHEMA);
 
 const FILTERS = {
   jalan:{k:'kondisi', l:'Kondisi Jalan', colors:KOND},
   jembatan:{k:'kondisi', l:'Kondisi Jembatan', colors:KOND},
   sungai:{k:'rawan_banjir', l:'Sungai Rawan Banjir', colors:{Ya:'#dc2626', Tidak:RIVER}},
-  rumah:{k:'status', l:'Status Rumah', colors:STATUS}
+  rumah:{k:'status', l:'Status Rumah', colors:STATUS},
+  batas:{k:'tingkat', l:'Tingkat Batas Wilayah', colors:TINGKAT}
 };
 
 /* ================= DATA CONTOH ================= */
 function dummyData(){
   return [
+    {id:'b1', layer:'batas', geometry:{type:'Polygon', coordinates:[[[116.0555,-8.4745],[116.0725,-8.4750],[116.0730,-8.4900],[116.0560,-8.4905],[116.0555,-8.4745]]]},
+      props:{nama:'Desa Senggigi', tingkat:'Desa', kepala:'Kepala Desa', keterangan:'Contoh batas desa (bukan batas resmi)'}},
+    {id:'b2', layer:'batas', geometry:{type:'Polygon', coordinates:[[[116.0560,-8.4752],[116.0718,-8.4757],[116.0720,-8.4840],[116.0562,-8.4838],[116.0560,-8.4752]]]},
+      props:{nama:'Dusun Senggigi', tingkat:'Dusun', kepala:'Kadus Senggigi', keterangan:''}},
+    {id:'b3', layer:'batas', geometry:{type:'Polygon', coordinates:[[[116.0562,-8.4838],[116.0720,-8.4840],[116.0723,-8.4895],[116.0565,-8.4898],[116.0562,-8.4838]]]},
+      props:{nama:'Dusun Montong', tingkat:'Dusun', kepala:'Kadus Montong', keterangan:''}},
     {id:'d1', layer:'jalan', geometry:{type:'LineString', coordinates:[[116.0580,-8.4760],[116.0588,-8.4790],[116.0594,-8.4820],[116.0598,-8.4850],[116.0603,-8.4880]]},
       props:{nama:'Jl. Raya Senggigi', jenis:'Aspal', kondisi:'Baik', lebar:7, keterangan:'Jalan utama desa'}},
     {id:'d2', layer:'jalan', geometry:{type:'LineString', coordinates:[[116.0594,-8.4820],[116.0615,-8.4825],[116.0640,-8.4832]]},
@@ -415,14 +436,49 @@ function lineLength(coords){
   return s;
 }
 function featLength(f){ return f.geometry.type === 'LineString' ? lineLength(f.geometry.coordinates) : 0; }
+// Luas poligon (m²) – rumus geodesik bola (sama seperti Leaflet.draw)
+function ringArea(ring){
+  const R = 6378137, rad = Math.PI/180; let a = 0;
+  for (let i=0;i<ring.length;i++){
+    const p1 = ring[i], p2 = ring[(i+1)%ring.length];
+    a += (p2[0]-p1[0])*rad * (2 + Math.sin(p1[1]*rad) + Math.sin(p2[1]*rad));
+  }
+  return Math.abs(a * R * R / 2);
+}
+function polyArea(coords){ return coords.length ? Math.max(0, ringArea(coords[0]) - coords.slice(1).reduce((s,r) => s + ringArea(r), 0)) : 0; }
+function featArea(f){ return f.geometry.type === 'Polygon' ? polyArea(f.geometry.coordinates) : 0; }
+function inRing(pt, ring){
+  let inside = false;
+  for (let i=0, j=ring.length-1; i<ring.length; j=i++){
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if (((yi > pt[1]) !== (yj > pt[1])) && (pt[0] < (xj-xi)*(pt[1]-yi)/(yj-yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+function inPolygon(pt, coords){ return inRing(pt, coords[0]) && !coords.slice(1).some(h => inRing(pt, h)); }
+function rumahDalam(f){
+  if (f.geometry.type !== 'Polygon') return [];
+  return features.filter(r => r.layer === 'rumah' && inPolygon(r.geometry.coordinates, f.geometry.coordinates));
+}
+function isiWilayah(f){
+  const rs = rumahDalam(f);
+  return {rumah: rs.length, jiwa: rs.reduce((s,r) => s + (Number(r.props.jiwa)||0), 0), rtlh: rs.filter(r => r.props.status === 'Tidak Layak Huni').length,
+    jembatan: features.filter(x => x.layer === 'jembatan' && inPolygon(x.geometry.coordinates, f.geometry.coordinates)).length};
+}
 function displayName(f){ return f.props.nama || f.props.kk || '(tanpa nama)'; }
 function colLabel(layer, k){
   if (k === 'panjang_m') return 'Panjang (m)';
+  if (k === 'luas_ha') return 'Luas (ha)';
+  if (k === 'jml_rumah') return 'Jml Rumah';
+  if (k === 'jml_jiwa') return 'Jml Jiwa';
   const f = SCHEMA[layer].fields.find(x => x.k === k);
   return f ? f.l.replace(' (opsional)','') : k;
 }
 function getVal(f, k){
   if (k === 'panjang_m') return Math.round(featLength(f));
+  if (k === 'luas_ha') return Math.round(featArea(f)/100)/100;
+  if (k === 'jml_rumah') return isiWilayah(f).rumah;
+  if (k === 'jml_jiwa') return isiWilayah(f).jiwa;
   return f.props[k];
 }
 function download(name, content, type){
@@ -493,6 +549,12 @@ function riverWeight(lebar){ const w = Number(lebar)||0; return w >= 10 ? 7 : w 
 
 function makeLayer(f){
   const p = f.props;
+  if (f.layer === 'batas'){
+    const c = TINGKAT[p.tingkat] || '#7c3aed', st = TINGKAT_STYLE[p.tingkat] || TINGKAT_STYLE.Desa;
+    const ll = f.geometry.coordinates.map(r => r.map(c => [c[1], c[0]]));
+    return L.polygon(ll, {color:c, weight:st.w, dashArray:st.dash, fillColor:c, fillOpacity:st.fill, opacity:.9})
+      .bindTooltip(esc(displayName(f)), {sticky:true});
+  }
   if (f.layer === 'jalan' || f.layer === 'sungai'){
     const ll = f.geometry.coordinates.map(c => [c[1], c[0]]);
     const style = f.layer === 'jalan'
@@ -515,6 +577,13 @@ function popupHtml(id){
     rows += `<tr><td>${esc(fd.l.replace(' (opsional)',''))}</td><td>${(v===''||v==null)?'-':esc(v)}</td></tr>`;
   });
   if (f.geometry.type === 'LineString') rows += `<tr><td>Panjang</td><td><b>${fmt(featLength(f))} m</b></td></tr>`;
+  else if (f.geometry.type === 'Polygon'){
+    const a = featArea(f), w = isiWilayah(f);
+    rows += `<tr><td>Luas</td><td><b>${fmt(a/10000,2)} ha</b> (${fmt(a)} m²)</td></tr>
+      <tr><td>Rumah di dalam</td><td><b>${w.rumah}</b> rumah · ${w.jiwa} jiwa</td></tr>
+      <tr><td>Tidak layak huni</td><td>${w.rtlh} rumah</td></tr>
+      <tr><td>Jembatan</td><td>${w.jembatan} unit</td></tr>`;
+  }
   else rows += `<tr><td>Koordinat</td><td>${f.geometry.coordinates[1].toFixed(6)}, ${f.geometry.coordinates[0].toFixed(6)}</td></tr>`;
   const foto = f.props.foto ? `<img src="${f.props.foto}" alt="foto">` : '';
   return `<div class="pp"><div class="pp-type">${S.icon} ${S.label}</div><h4>${esc(displayName(f))}</h4>
@@ -539,15 +608,17 @@ function render(){
   LAYERS.forEach(l => groups[l].clearLayers());
   featureLayers = {};
   // urutan: sungai paling bawah, lalu jalan, lalu titik
-  const order = {sungai:0, jalan:1, jembatan:2, rumah:3};
-  [...features].sort((a,b) => order[a.layer]-order[b.layer]).forEach(f => {
+  const order = {batas:-1, sungai:0, jalan:1, jembatan:2, rumah:3};
+  // batas: wilayah besar digambar dulu supaya RT/RW kecil tetap bisa diklik
+  const tOrder = {Desa:0, Dusun:1, RW:2, RT:3};
+  [...features].sort((a,b) => (order[a.layer]-order[b.layer]) || ((tOrder[a.props.tingkat]??0)-(tOrder[b.props.tingkat]??0))).forEach(f => {
     if (!passFilter(f)) return;
     const lyr = makeLayer(f);
     lyr.bindPopup(() => popupHtml(f.id), {maxWidth:300, minWidth:230});
     groups[f.layer].addLayer(lyr);
     featureLayers[f.id] = lyr;
   });
-  groups.sungai.bringToBack && groups.sungai.bringToBack();
+  groups.batas.bringToBack();
   updateCounts(); renderTable(); renderStats(); doSearch();
 }
 
@@ -569,6 +640,8 @@ legend.onAdd = function(){
   const ln = (c, w, dash) => `<span class="ln" style="border-top:${w}px ${dash?'dashed':'solid'} ${c}"></span>`;
   const dt = c => `<span class="dot" style="background:${c};border-radius:3px"></span>`;
   d.innerHTML = `<div class="lh"><span>Legenda</span><span>▾</span></div><div class="lb">
+    <div class="ls">Batas Wilayah</div>
+    ${Object.keys(TINGKAT).map(t => `<div class="li">${ln(TINGKAT[t], 3, TINGKAT_STYLE[t].dash)}${t}</div>`).join('')}
     <div class="ls">Jalan</div>
     <div class="li">${ln(KOND.Baik,4)}Baik</div><div class="li">${ln(KOND.Sedang,4)}Sedang</div><div class="li">${ln(KOND.Rusak,4)}Rusak</div>
     <div class="ls">Sungai</div>
@@ -642,7 +715,7 @@ function doSearch(){
   if (!q){ box.innerHTML = ''; return; }
   const res = features.filter(f => Object.entries(f.props).some(([k,v]) => k !== 'foto' && String(v ?? '').toLowerCase().includes(q))).slice(0, 30);
   box.innerHTML = res.length ? res.map(f => {
-    const sub = f.layer === 'rumah' ? `RT ${f.props.rt||'-'}/RW ${f.props.rw||'-'} · ${f.props.status||''}` : (f.props.kondisi || f.props.jenis || '');
+    const sub = f.layer === 'batas' ? (f.props.tingkat || '') : f.layer === 'rumah' ? `RT ${f.props.rt||'-'}/RW ${f.props.rw||'-'} · ${f.props.status||''}` : (f.props.kondisi || f.props.jenis || '');
     return `<div class="sr" data-id="${f.id}"><span>${SCHEMA[f.layer].icon}</span><div><b>${esc(displayName(f))}</b><small>${SCHEMA[f.layer].label} · ${esc(sub)}</small></div></div>`;
   }).join('') : '<div class="muted" style="padding:8px">Tidak ditemukan.</div>';
   box.querySelectorAll('.sr').forEach(el => el.onclick = () => zoomTo(el.dataset.id));
@@ -723,17 +796,26 @@ function renderStats(){
     grp[key].r++; grp[key].j += Number(f.props.jiwa)||0; if (f.props.status === 'Tidak Layak Huni') grp[key].t++;
   });
   const keys = Object.keys(grp).sort((a,b) => a.localeCompare(b, 'id', {numeric:true}));
-  h += `<h3>Per RT/RW</h3><div class="tbl-wrap" style="max-height:none"><table class="dt"><thead><tr><th>RT/RW</th><th>Rumah</th><th>Jiwa</th><th>Tdk Layak</th></tr></thead><tbody>` +
+  h += `<h3>Per RT/RW (dari isian data rumah)</h3><div class="tbl-wrap" style="max-height:none"><table class="dt"><thead><tr><th>RT/RW</th><th>Rumah</th><th>Jiwa</th><th>Tdk Layak</th></tr></thead><tbody>` +
     (keys.length ? keys.map(k => `<tr><td>${esc(k)}</td><td>${grp[k].r}</td><td>${grp[k].j}</td><td>${grp[k].t}</td></tr>`).join('') : '<tr><td colspan="4" class="muted">Belum ada data rumah.</td></tr>') +
     `</tbody></table></div>`;
+
+  const tOrd = {Desa:0, Dusun:1, RW:2, RT:3};
+  const batas = by('batas').sort((a,b) => ((tOrd[a.props.tingkat]??9)-(tOrd[b.props.tingkat]??9)) || displayName(a).localeCompare(displayName(b),'id',{numeric:true}));
+  h += `<h3>Per Batas Wilayah (dihitung dari peta)</h3><div class="tbl-wrap" style="max-height:none"><table class="dt"><thead><tr><th>Wilayah</th><th>Luas (ha)</th><th>Rumah</th><th>Jiwa</th><th>Tdk Layak</th></tr></thead><tbody>` +
+    (batas.length ? batas.map(f => { const w = isiWilayah(f);
+      return `<tr data-id="${f.id}" style="cursor:pointer"><td><span class="dot" style="background:${TINGKAT[f.props.tingkat]||GREY}"></span> ${esc(displayName(f))} <span class="muted">${esc(f.props.tingkat||'')}</span></td><td>${fmt(featArea(f)/10000,2)}</td><td>${w.rumah}</td><td>${w.jiwa}</td><td>${w.rtlh}</td></tr>`; }).join('')
+      : '<tr><td colspan="5" class="muted">Belum ada batas wilayah. Gambar lewat tombol "Batas Wilayah".</td></tr>') +
+    `</tbody></table></div>`;
   $('#statsBox').innerHTML = h;
+  $('#statsBox').querySelectorAll('tr[data-id]').forEach(tr => tr.onclick = () => zoomTo(tr.dataset.id));
 }
 
 /* ================= MENGGAMBAR ================= */
 let drawType = null, editGeomId = null;
 function showBar(msg, mode){
   $('#drawMsg').textContent = msg;
-  $('#drawUndo').classList.toggle('hidden', mode !== 'line');
+  $('#drawUndo').classList.toggle('hidden', mode !== 'line' && mode !== 'polygon');
   $('#drawOk').classList.toggle('hidden', mode === 'point');
   $('#drawOk').textContent = mode === 'edit' ? 'Simpan Posisi' : 'Selesai';
   $('#drawBar').classList.remove('hidden');
@@ -745,7 +827,11 @@ function startDraw(type){
   drawType = type;
   if (isMobile()) setSidebar(false);
   const S = SCHEMA[type];
-  if (S.geom === 'Line'){
+  if (S.geom === 'Polygon'){
+    const c = '#7c3aed';
+    map.pm.enableDraw('Polygon', {templineStyle:{color:c, weight:3}, hintlineStyle:{color:c, dashArray:[5,5]}, pathOptions:{color:c, weight:3, fillOpacity:.1}, finishOn:'dblclick'});
+    showBar('Menggambar batas wilayah: klik titik-titik sudut mengelilingi area, lalu tekan Selesai', 'polygon');
+  } else if (S.geom === 'Line'){
     const c = type === 'sungai' ? RIVER : '#0f766e';
     map.pm.enableDraw('Line', {templineStyle:{color:c, weight:4}, hintlineStyle:{color:c, dashArray:[5,5]}, pathOptions:{color:c, weight:5}, finishOn:'dblclick'});
     showBar(`Menggambar ${S.label.toLowerCase()}: klik titik-titik di peta, lalu tekan Selesai`, 'line');
@@ -759,16 +845,18 @@ map.on('pm:create', e => {
   map.removeLayer(e.layer);
   map.pm.disableDraw(); hideBar();
   if (geom.type === 'LineString' && geom.coordinates.length < 2){ toast('Garis minimal 2 titik'); return; }
+  if (geom.type === 'Polygon' && geom.coordinates[0].length < 4){ toast('Area minimal 3 titik'); return; }
   openForm(drawType, {geometry: geom});
 });
-$('#drawUndo').onclick = () => { try { map.pm.Draw.Line._removeLastVertex(); } catch(e){} };
+const activeDrawer = () => (drawType && SCHEMA[drawType].geom === 'Polygon') ? map.pm.Draw.Polygon : map.pm.Draw.Line;
+$('#drawUndo').onclick = () => { try { activeDrawer()._removeLastVertex(); } catch(e){} };
 $('#drawOk').onclick = () => {
   if (editGeomId) return saveGeomEdit();
   try {
-    const d = map.pm.Draw.Line;
-    if (d._layer && d._layer.getLatLngs().length >= 2) d._finishShape();
-    else toast('Tambahkan minimal 2 titik dulu');
-  } catch(e){ toast('Klik titik terakhir sekali lagi untuk selesai'); }
+    const d = activeDrawer(), min = d === map.pm.Draw.Polygon ? 3 : 2;
+    if (d._layer && d._layer.getLatLngs().length >= min) d._finishShape();
+    else toast(`Tambahkan minimal ${min} titik dulu`);
+  } catch(e){ toast('Klik titik pertama/terakhir sekali lagi untuk selesai'); }
 };
 $('#drawCancel').onclick = () => { cancelAll(); toast('Dibatalkan'); };
 function cancelAll(){
@@ -784,7 +872,7 @@ function editGeom(id){
   lyr.pm.enable({allowSelfIntersection:true, draggable:true});
   if (lyr.dragging) lyr.dragging.enable();
   const f = features.find(x => x.id === id);
-  showBar(f.geometry.type === 'Point' ? 'Geser ikon ke lokasi baru' : 'Geser titik-titik garis (klik kanan titik untuk menghapus)', 'edit');
+  showBar(f.geometry.type === 'Point' ? 'Geser ikon ke lokasi baru' : (f.geometry.type === 'Polygon' ? 'Geser titik sudut batas wilayah (klik kanan titik untuk menghapus)' : 'Geser titik-titik garis (klik kanan titik untuk menghapus)'), 'edit');
 }
 function saveGeomEdit(){
   const id = editGeomId, lyr = featureLayers[id], f = features.find(x => x.id === id);
@@ -806,6 +894,7 @@ function openForm(layer, ctx){
   formCtx = {layer, id: ctx.id || null, geometry: ctx.geometry || (f && f.geometry)};
   let html = '<form id="featForm"><div class="modal-body"><div class="form-grid">';
   if (formCtx.geometry.type === 'LineString') html += `<div class="info-box">📏 Panjang terhitung otomatis: <b>${fmt(lineLength(formCtx.geometry.coordinates))} m</b></div>`;
+  else if (formCtx.geometry.type === 'Polygon'){ const a = polyArea(formCtx.geometry.coordinates); html += `<div class="info-box">📐 Luas terhitung otomatis: <b>${fmt(a/10000,2)} ha</b> (${fmt(a)} m²)</div>`; }
   else html += `<div class="info-box">📍 Koordinat: ${formCtx.geometry.coordinates[1].toFixed(6)}, ${formCtx.geometry.coordinates[0].toFixed(6)}</div>`;
   S.fields.forEach(fd => {
     const v = p[fd.k] ?? '';
@@ -909,6 +998,7 @@ $('#btnExportGeo').onclick = () => {
     const props = {id:f.id, layer:f.layer, ...f.props};
     if (!withFoto) delete props.foto;
     if (f.geometry.type === 'LineString') props.panjang_m = Math.round(featLength(f));
+    if (f.geometry.type === 'Polygon') props.luas_ha = Math.round(featArea(f)/100)/100;
     return {type:'Feature', properties:props, geometry:f.geometry};
   })};
   if (!fc.features.length) return toast('Tidak ada data untuk diekspor');
@@ -922,6 +1012,7 @@ function rowsFor(layer){
     const r = {};
     S.fields.forEach(fd => { r[fd.l.replace(' (opsional)','')] = fd.t === 'photo' ? (f.props[fd.k] ? 'Ada' : '-') : (f.props[fd.k] ?? ''); });
     if (f.geometry.type === 'LineString') r['Panjang (m)'] = Math.round(featLength(f));
+    else if (f.geometry.type === 'Polygon'){ const w = isiWilayah(f); r['Luas (ha)'] = Math.round(featArea(f)/100)/100; r['Jumlah Rumah'] = w.rumah; r['Jumlah Jiwa'] = w.jiwa; r['Rumah Tidak Layak Huni'] = w.rtlh; }
     else { r['Lintang'] = f.geometry.coordinates[1]; r['Bujur'] = f.geometry.coordinates[0]; }
     return r;
   });
@@ -951,6 +1042,7 @@ $('#btnExportCsv').onclick = () => {
 
 function inferLayer(geom, p){
   if (p.layer && SCHEMA[p.layer]) return p.layer;
+  if (geom.type === 'Polygon') return 'batas';
   if (geom.type === 'Point') return (p.kk || p.jiwa || p.rt) ? 'rumah' : 'jembatan';
   return (p.rawan_banjir || /sungai|kali|saluran/i.test((p.jenis||'') + ' ' + (p.nama||''))) ? 'sungai' : 'jalan';
 }
@@ -967,13 +1059,16 @@ $('#importFile').onchange = e => {
         if (!g){ skip++; return; }
         const parts = g.type === 'MultiLineString' ? g.coordinates.map(c => ({type:'LineString', coordinates:c}))
                     : g.type === 'MultiPoint' ? g.coordinates.map(c => ({type:'Point', coordinates:c}))
-                    : (g.type === 'LineString' || g.type === 'Point') ? [g] : [];
+                    : g.type === 'MultiPolygon' ? g.coordinates.map(c => ({type:'Polygon', coordinates:c}))
+                    : (g.type === 'LineString' || g.type === 'Point' || g.type === 'Polygon') ? [g] : [];
         if (!parts.length){ skip++; return; }
         parts.forEach(geom => {
-          geom = {type:geom.type, coordinates: geom.type === 'Point' ? geom.coordinates.slice(0,2) : geom.coordinates.map(c => c.slice(0,2))};
+          const c2 = c => c.slice(0,2);
+          geom = {type:geom.type, coordinates: geom.type === 'Point' ? c2(geom.coordinates)
+                  : geom.type === 'Polygon' ? geom.coordinates.map(r => r.map(c2)) : geom.coordinates.map(c2)};
           let layer = as === 'auto' ? inferLayer(geom, p) : as;
-          if (SCHEMA[layer].geom === 'Line' && geom.type !== 'LineString'){ skip++; return; }
-          if (SCHEMA[layer].geom === 'Point' && geom.type !== 'Point'){ skip++; return; }
+          const need = {Line:'LineString', Point:'Point', Polygon:'Polygon'}[SCHEMA[layer].geom];
+          if (geom.type !== need){ skip++; return; }
           const props = {}; SCHEMA[layer].fields.forEach(fd => props[fd.k] = p[fd.k] ?? '');
           if (!props.nama && !props.kk){ const nm = p.name || p.NAMA || p.Nama || ''; if (layer === 'rumah') props.kk = nm; else props.nama = nm; }
           features.push({id: uid(), layer, geometry: geom, props, created: new Date().toISOString()}); ok++;
